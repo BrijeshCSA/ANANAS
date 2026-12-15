@@ -6,8 +6,11 @@ os.environ.setdefault("SECRET_KEY", "aaQ13axAPQEcczQa")
 
 import re
 import time
-import threading
+import random
+import queue
+import socket
 import logging
+import threading
 
 import vk_api
 from flask import Flask, request
@@ -15,7 +18,7 @@ from flask import Flask, request
 from config import BOT_TOKEN, GROUP_ID, check_token
 from database import conn, cur
 from logger import setup
-from utils import try_delete, send
+from utils import try_delete
 
 from handlers.help import cmd_help
 from handlers.punish import (
@@ -49,6 +52,7 @@ from handlers.leaderboard import (
 )
 from handlers import admin_panel, rp, custom_cmd
 
+socket.setdefaulttimeout(15)
 setup()
 
 try:
@@ -70,16 +74,67 @@ except Exception as e:
 vk_session = vk_api.VkApi(token=BOT_TOKEN)
 vk = vk_session.get_api()
 
-msg_lock = threading.Lock()
+
+# ── Защита от флуд-контроля ВК и random_id=0 ────────────────
+_send_lock = threading.Lock()
+_last_send_ts = 0.0
+
+
+class _SafeMessages:
+    def __init__(self, orig):
+        self._orig = orig
+
+    def __getattr__(self, name):
+        return getattr(self._orig, name)
+
+    def send(self, *args, **kwargs):
+        global _last_send_ts
+        with _send_lock:
+            # Минимум 0.7 сек между сообщениями от сообщества
+            now = time.time()
+            wait = 0.7 - (now - _last_send_ts)
+            if wait > 0:
+                time.sleep(wait)
+
+            kwargs["random_id"] = random.randint(1, 2_147_483_647)
+
+            last_err = None
+            for attempt in range(5):
+                try:
+                    res = self._orig.send(*args, **kwargs)
+                    _last_send_ts = time.time()
+                    return res
+                except vk_api.VkApiError as e:
+                    last_err = e
+                    code = getattr(e, "code", None)
+                    logging.warning("VK send error attempt=%s code=%s: %s", attempt, code, e)
+                    if code in (6, 9, 10):
+                        time.sleep(1.0 + attempt * 0.5)
+                        continue
+                    return None
+                except Exception as e:
+                    logging.warning("VK send exception: %s", e)
+                    return None
+            if last_err:
+                logging.warning("VK send failed after retries: %s", last_err)
+            return None
+
+
+vk.messages = _SafeMessages(vk.messages)
+
+# Очередь: все сообщения обрабатываются строго по одному в одном потоке
+msg_queue = queue.Queue()
 _known_chats = set()
 
 
 def _cmd_id(vk_, msg, peer_id, from_id):
-    send(
-        vk_, peer_id,
-        f"📍 peer_id: {peer_id}\n"
-        f"🆔 chat_id: {peer_id - 2_000_000_000 if peer_id >= 2_000_000_000 else '—'}\n"
-        f"👤 from_id: {from_id}",
+    vk_.messages.send(
+        peer_id=peer_id,
+        message=(
+            f"📍 peer_id: {peer_id}\n"
+            f"🆔 chat_id: {peer_id - 2_000_000_000 if peer_id >= 2_000_000_000 else '—'}\n"
+            f"👤 from_id: {from_id}"
+        ),
     )
 
 
@@ -179,65 +234,77 @@ def _route(text_low: str) -> str:
     return parts[0]
 
 
-def _handle_message_inner(msg):
-    _t0 = time.time()
-    peer_id = msg["peer_id"]
-    from_id = msg["from_id"]
+def handle_message_sync(msg):
+    try:
+        _t0 = time.time()
+        peer_id = msg["peer_id"]
+        from_id = msg["from_id"]
 
-    raw_text = msg.get("text", "").strip()
-    text = _clean(raw_text)
-    msg["text"] = text
-    low = text.lower()
+        raw_text = msg.get("text", "").strip()
+        text = _clean(raw_text)
 
-    logging.info("MSG peer=%s from=%s text=%r", peer_id, from_id, text[:80])
+        # Исправляем "/рп обнять" -> "рп обнять"
+        if text.lower().startswith("/рп "):
+            text = text[1:]
 
-    if peer_id not in _known_chats:
-        cur.execute("INSERT OR IGNORE INTO chats (peer_id) VALUES (?)", (peer_id,))
-        conn.commit()
-        _known_chats.add(peer_id)
+        msg["text"] = text
+        low = text.lower()
 
-    if is_gbanned(from_id):
-        try_delete(vk, msg["id"])
-        return
+        logging.info("MSG peer=%s from=%s text=%r", peer_id, from_id, text[:80])
 
-    cmd = _route(low)
+        if peer_id not in _known_chats:
+            cur.execute("INSERT OR IGNORE INTO chats (peer_id) VALUES (?)", (peer_id,))
+            conn.commit()
+            _known_chats.add(peer_id)
 
-    cur.execute("SELECT bot_enabled FROM chats WHERE peer_id=?", (peer_id,))
-    row = cur.fetchone()
-    if row and row[0] == 0 and cmd not in ("/start", "/старт"):
-        return
+        if is_gbanned(from_id):
+            try_delete(vk, msg["id"])
+            return
 
-    if is_muted(peer_id, from_id):
-        try_delete(vk, msg["id"])
-        return
+        cmd = _route(low)
 
-    if not low.startswith("/") and not low.startswith("!"):
-        track_event(from_id, "message", 1)
+        cur.execute("SELECT bot_enabled FROM chats WHERE peer_id=?", (peer_id,))
+        row = cur.fetchone()
+        if row and row[0] == 0 and cmd not in ("/start", "/старт"):
+            return
 
-    handler = ROUTE.get(cmd)
-    if handler:
+        if is_muted(peer_id, from_id):
+            try_delete(vk, msg["id"])
+            return
+
+        if not low.startswith("/") and not low.startswith("!"):
+            track_event(from_id, "message", 1)
+
+        handler = ROUTE.get(cmd)
+        if handler:
+            try:
+                handler(vk, msg, peer_id, from_id)
+            except Exception:
+                logging.exception("Handler %s failed", cmd)
+            dt = time.time() - _t0
+            if dt > 0.5:
+                logging.warning("SLOW handler cmd=%s took %.2fs", cmd, dt)
+            return
+
+        if rp.try_handle(vk, msg, peer_id, from_id):
+            return
+
+        if low.startswith("/"):
+            custom_cmd.try_handle(vk, msg, peer_id, from_id)
+    except Exception:
+        logging.exception("handle_message_sync failed")
+
+
+def _worker():
+    while True:
+        msg = msg_queue.get()
         try:
-            handler(vk, msg, peer_id, from_id)
-        except Exception:
-            logging.exception("Handler %s failed", cmd)
-        dt = time.time() - _t0
-        if dt > 0.5:
-            logging.warning("SLOW handler cmd=%s took %.2fs", cmd, dt)
-        return
-
-    if rp.try_handle(vk, msg, peer_id, from_id):
-        return
-
-    if low.startswith("/"):
-        custom_cmd.try_handle(vk, msg, peer_id, from_id)
+            handle_message_sync(msg)
+        finally:
+            msg_queue.task_done()
 
 
-def handle_message(msg):
-    with msg_lock:
-        try:
-            _handle_message_inner(msg)
-        except Exception:
-            logging.exception("handle_message failed")
+threading.Thread(target=_worker, daemon=True).start()
 
 
 @app.route("/", methods=["GET"])
@@ -255,7 +322,6 @@ def callback():
         return "forbidden", 403
 
     etype = data.get("type")
-    logging.info("CALLBACK type=%s", etype)
 
     if etype == "confirmation":
         return CONFIRMATION_CODE, 200
@@ -263,7 +329,7 @@ def callback():
     if etype == "message_new":
         msg = data.get("object", {}).get("message")
         if msg and not msg.get("out"):
-            threading.Thread(target=handle_message, args=(msg,), daemon=True).start()
+            msg_queue.put(msg)
 
     return "ok", 200
 
