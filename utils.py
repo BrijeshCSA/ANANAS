@@ -1,36 +1,43 @@
 import re
 import time
 import random
+import socket
 import logging
 from collections import defaultdict
 import vk_api
+
+# Защита от зависания сетевых запросов
+socket.setdefaulttimeout(15)
 
 _buckets = defaultdict(list)
 
 
 def rate_ok(user_id: int, limit: int = 3, window: int = 10) -> bool:
-    # Лимит отключён — всегда разрешаем
     return True
 
 
 def send(vk, peer_id, message, **kw):
-    for attempt in range(2):
+    for attempt in range(3):
         try:
-            kw["random_id"] = random.randint(1, 2**31 - 1)
+            kw["random_id"] = random.randint(1, 2_147_483_647)
             vk.messages.send(peer_id=peer_id, message=message, **kw)
-            return
+            return True
         except vk_api.VkApiError as e:
-            logging.warning("send fail peer=%s attempt=%s: %s", peer_id, attempt, e)
-            if e.code == 9:
+            logging.warning("send fail peer=%s attempt=%s code=%s: %s", peer_id, attempt, getattr(e, "code", "?"), e)
+            if getattr(e, "code", None) in (6, 9):
                 time.sleep(1)
                 continue
-            return
+            return False
+        except Exception as e:
+            logging.warning("send error peer=%s: %s", peer_id, e)
+            return False
+    return False
 
 
 def try_delete(vk, message_id):
     try:
         vk.messages.delete(message_ids=message_id, delete_for_all=1)
-    except vk_api.VkApiError:
+    except Exception:
         pass
 
 
@@ -88,7 +95,6 @@ def user_name(vk, uid: int) -> str:
 
 
 def user_names(vk, uids) -> dict:
-    """Возвращает {uid: 'Имя Фамилия'}, делая максимум 1 HTTP-запрос."""
     clean = []
     for u in uids:
         try:
