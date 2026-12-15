@@ -1,10 +1,17 @@
+import os
+
+# Запасные значения на случай, если не заданы в Bothost
+os.environ.setdefault("GROUP_ID", "244238672")
+os.environ.setdefault("CONFIRMATION_CODE", "52a99a89")
+os.environ.setdefault("SECRET_KEY", "aaQ13axAPQEcczQa")
+
 import re
 import time
-import signal
-import sys
+import threading
 import logging
+
 import vk_api
-from vk_api.bot_longpoll import VkBotLongPoll, VkBotEventType
+from flask import Flask, request
 
 from config import BOT_TOKEN, GROUP_ID, check_token
 from database import conn, cur
@@ -23,9 +30,7 @@ from handlers.staff import (
     cmd_staff, cmd_gstaff, cmd_roles, cmd_grole, cmd_set_chat_rank,
 )
 from handlers.promos import cmd_createpromo, cmd_promo
-from handlers.economy import (
-    cmd_balance, cmd_daily, cmd_work, cmd_transfer,
-)
+from handlers.economy import cmd_balance, cmd_daily, cmd_work, cmd_transfer
 from handlers.shop import (
     cmd_shop, cmd_shop_tech, cmd_shop_cars, cmd_shop_houses, cmd_shop_business,
     cmd_buy, cmd_sell, cmd_inventory,
@@ -47,12 +52,27 @@ from handlers import admin_panel, rp, custom_cmd
 
 setup()
 
-if not check_token():
-    sys.exit("❌ Токен не прошёл проверку")
+try:
+    cur.execute("PRAGMA busy_timeout=30000")
+except Exception:
+    pass
+
+app = Flask(__name__)
+
+CONFIRMATION_CODE = os.getenv("CONFIRMATION_CODE", "52a99a89")
+SECRET_KEY = os.getenv("SECRET_KEY", "aaQ13axAPQEcczQa")
+
+try:
+    if not check_token():
+        logging.warning("⚠️ Токен не прошёл проверку, но веб-сервер запускается")
+except Exception as e:
+    logging.warning("⚠️ Ошибка проверки токена: %s", e)
 
 vk_session = vk_api.VkApi(token=BOT_TOKEN)
 vk = vk_session.get_api()
-lp = VkBotLongPoll(vk_session, GROUP_ID)
+
+db_lock = threading.Lock()
+_known_chats = set()
 
 
 def _cmd_id(vk_, msg, peer_id, from_id):
@@ -141,7 +161,6 @@ ROUTE = {
     "/топказино":  cmd_top_casino,
 }
 
-# Упоминание самого сообщества в тексте: "[club123|@bot] /help" → "/help"
 _OWN_MENTION_RE = re.compile(
     r"\[(?:club|public)" + str(GROUP_ID) + r"\|[^\]]+\]",
     re.IGNORECASE,
@@ -156,91 +175,94 @@ def _route(text_low: str) -> str:
     parts = text_low.split()
     if not parts:
         return ""
-    if len(parts) >= 2:
-        two = " ".join(parts[:2])
-        if two in ROUTE:
-            return two
+    if len(parts) >= 2 and " ".join(parts[:2]) in ROUTE:
+        return " ".join(parts[:2])
     return parts[0]
 
 
-def on_signal(signum, frame):
-    logging.info("Получен сигнал %s — завершение", signum)
-    try:
-        conn.commit()
-    except Exception:
-        pass
-    sys.exit(0)
+def handle_message(msg):
+    _t0 = time.time()
+    peer_id = msg["peer_id"]
+    from_id = msg["from_id"]
+
+    raw_text = msg.get("text", "").strip()
+    text = _clean(raw_text)
+    msg["text"] = text
+    low = text.lower()
+
+    with db_lock:
+        if peer_id not in _known_chats:
+            cur.execute("INSERT OR IGNORE INTO chats (peer_id) VALUES (?)", (peer_id,))
+            conn.commit()
+            _known_chats.add(peer_id)
+
+        if is_gbanned(from_id):
+            try_delete(vk, msg["id"])
+            return
+
+        cmd = _route(low)
+
+        cur.execute("SELECT bot_enabled FROM chats WHERE peer_id=?", (peer_id,))
+        row = cur.fetchone()
+        if row and row[0] == 0 and cmd not in ("/start", "/старт"):
+            return
+
+        if is_muted(peer_id, from_id):
+            try_delete(vk, msg["id"])
+            return
+
+    if not low.startswith("/") and not low.startswith("!"):
+        track_event(from_id, "message", 1)
+
+    handler = ROUTE.get(cmd)
+    if handler:
+        try:
+            handler(vk, msg, peer_id, from_id)
+        except Exception as e:
+            logging.exception("Handler %s failed: %s", cmd, e)
+        dt = time.time() - _t0
+        if dt > 0.5:
+            logging.warning("SLOW handler cmd=%s took %.2fs", cmd, dt)
+        return
+
+    if rp.try_handle(vk, msg, peer_id, from_id):
+        return
+
+    if low.startswith("/"):
+        custom_cmd.try_handle(vk, msg, peer_id, from_id)
 
 
-signal.signal(signal.SIGTERM, on_signal)
-signal.signal(signal.SIGINT, on_signal)
+@app.route("/", methods=["GET"])
+@app.route("/webhook", methods=["GET"])
+def health():
+    return "Bot is running", 200
 
-# Кэш известных чатов — чтобы не делать INSERT/commit на каждое сообщение
-_known_chats = set()
-cur.execute("SELECT peer_id FROM chats")
-_known_chats.update(r[0] for r in cur.fetchall())
 
-logging.info("🚀 Бот запущен (group_id=%s, chats=%s)", GROUP_ID, len(_known_chats))
+@app.route("/", methods=["POST"])
+@app.route("/webhook", methods=["POST"])
+def callback():
+    data = request.get_json(force=True, silent=True) or {}
 
-while True:
-    try:
-        for event in lp.listen():
-            if event.type != VkBotEventType.MESSAGE_NEW:
-                continue
+    if SECRET_KEY and data.get("secret") and data.get("secret") != SECRET_KEY:
+        return "forbidden", 403
 
-            _t0 = time.time()
-            msg = event.object.message
-            peer_id = msg["peer_id"]
-            from_id = msg["from_id"]
+    etype = data.get("type")
 
-            raw_text = msg.get("text", "").strip()
-            text = _clean(raw_text)
-            if text != raw_text:
-                try:
-                    msg["text"] = text
-                except Exception:
-                    pass
-            low = text.lower()
+    if etype == "confirmation":
+        return CONFIRMATION_CODE, 200
 
-            if peer_id not in _known_chats:
-                cur.execute("INSERT OR IGNORE INTO chats (peer_id) VALUES (?)", (peer_id,))
-                conn.commit()
-                _known_chats.add(peer_id)
+    if etype == "message_new":
+        msg = data.get("object", {}).get("message")
+        if msg:
+            threading.Thread(target=handle_message, args=(msg,), daemon=True).start()
 
-            if is_gbanned(from_id):
-                try_delete(vk, msg["id"])
-                continue
+    return "ok", 200
 
-            cmd = _route(low)
 
-            cur.execute("SELECT bot_enabled FROM chats WHERE peer_id=?", (peer_id,))
-            row = cur.fetchone()
-            if row and row[0] == 0 and cmd not in ("/start", "/старт"):
-                continue
+if __name__ == "__main__":
+    cur.execute("SELECT peer_id FROM chats")
+    _known_chats.update(r[0] for r in cur.fetchall())
 
-            if is_muted(peer_id, from_id):
-                try_delete(vk, msg["id"])
-                continue
-
-            if not low.startswith("/") and not low.startswith("!"):
-                track_event(from_id, "message", 1)
-
-            handler = ROUTE.get(cmd)
-            if handler:
-                try:
-                    handler(vk, msg, peer_id, from_id)
-                except Exception as e:
-                    logging.exception("Handler %s failed: %s", cmd, e)
-                _dt = time.time() - _t0
-                if _dt > 0.5:
-                    logging.warning("SLOW handler cmd=%s took %.2fs", cmd, _dt)
-                continue
-
-            if rp.try_handle(vk, msg, peer_id, from_id):
-                continue
-
-            if low.startswith("/"):
-                custom_cmd.try_handle(vk, msg, peer_id, from_id)
-
-    except Exception as e:
-        logging.exception("LongPoll error: %s", e)
+    port = int(os.getenv("PORT") or os.getenv("SERVER_PORT") or 5000)
+    logging.info("🌐 Flask запущен на 0.0.0.0:%s", port)
+    app.run(host="0.0.0.0", port=port, threaded=True, use_reloader=False)
