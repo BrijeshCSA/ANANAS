@@ -1,3 +1,5 @@
+import re
+import time
 import signal
 import sys
 import logging
@@ -7,7 +9,7 @@ from vk_api.bot_longpoll import VkBotLongPoll, VkBotEventType
 from config import BOT_TOKEN, GROUP_ID, check_token
 from database import conn, cur
 from logger import setup
-from utils import try_delete
+from utils import try_delete, send
 
 from handlers.help import cmd_help
 from handlers.punish import (
@@ -52,11 +54,21 @@ vk_session = vk_api.VkApi(token=BOT_TOKEN)
 vk = vk_session.get_api()
 lp = VkBotLongPoll(vk_session, GROUP_ID)
 
+
+def _cmd_id(vk_, msg, peer_id, from_id):
+    send(
+        vk_, peer_id,
+        f"📍 peer_id: {peer_id}\n"
+        f"🆔 chat_id: {peer_id - 2_000_000_000 if peer_id >= 2_000_000_000 else '—'}\n"
+        f"👤 from_id: {from_id}",
+    )
+
+
 ROUTE = {
+    "/id":    _cmd_id,
     "/help":  cmd_help,
     "/помощь": cmd_help,
 
-    # Moderation
     "/мут":      cmd_mute,      "/mute":     cmd_mute,
     "/unmute":   cmd_unmute,
     "/warn":     cmd_warn,      "/варн":     cmd_warn,
@@ -72,25 +84,21 @@ ROUTE = {
     "/rules":    cmd_rules,     "/правила":  cmd_rules,
     "/setrules": cmd_setrules,
 
-    # Staff
     "/staff":   cmd_staff,      "/стафф":  cmd_staff,
     "/gstaff":  cmd_gstaff,
     "/roles":   cmd_roles,      "/звания": cmd_roles,
     "/grole":   cmd_grole,
     "/setrank": cmd_set_chat_rank,
 
-    # Promos
     "/createpromo": cmd_createpromo,
     "/promo":       cmd_promo,
 
-    # Admin panel (DM only)
     "/admin":           admin_panel.cmd_admin,
     "/admin_chats":     admin_panel.cmd_admin_chats,
     "/admin_gbans":     admin_panel.cmd_admin_gbans,
     "/admin_unban":     admin_panel.cmd_admin_unban,
     "/admin_broadcast": admin_panel.cmd_admin_broadcast,
 
-    # Economy
     "/баланс":  cmd_balance,    "/bal":   cmd_balance,
     "/daily":   cmd_daily,      "/дейли": cmd_daily,
     "/работа":  cmd_work,       "/work":  cmd_work,
@@ -98,7 +106,6 @@ ROUTE = {
     "/приз":    cmd_prize,
     "/бонус":   cmd_sub_bonus,
 
-    # Shop
     "/магазин":          cmd_shop,
     "/магазин техника":  cmd_shop_tech,
     "/магазин авто":     cmd_shop_cars,
@@ -110,13 +117,11 @@ ROUTE = {
     "/установить":       cmd_install,
     "/снять":            cmd_uninstall,
 
-    # Houses / Businesses / Casino / Cars
     "/дом":     cmd_house,
     "/бизнес":  cmd_business,
     "/казино":  cmd_casino,
     "/машина":  cmd_car,
 
-    # Tasks / Weekly / Quests
     "/задания":          cmd_tasks,       "/tasks":   cmd_tasks,
     "/задание":          cmd_claim_tasks,
     "/задание забрать":  cmd_claim_tasks,
@@ -126,17 +131,36 @@ ROUTE = {
     "/забратьквест":     cmd_claim_quest,
     "/квест забрать":    cmd_claim_quest,
 
-    # Profile / Leaderboards
     "/профиль":    cmd_profile,      "/profile":   cmd_profile,
     "/кто":        cmd_profile,
     "/топ":        cmd_top_balance,
-    "/топквесты":  cmd_top_quests,
     "/топквесты":  cmd_top_quests,
     "/топ неделя": cmd_top_weekly,
     "/топнеделя":  cmd_top_weekly,
     "/топ казино": cmd_top_casino,
     "/топказино":  cmd_top_casino,
 }
+
+# Упоминание самого сообщества в тексте: "[club123|@bot] /help" → "/help"
+_OWN_MENTION_RE = re.compile(
+    r"\[(?:club|public)" + str(GROUP_ID) + r"\|[^\]]+\]",
+    re.IGNORECASE,
+)
+
+
+def _clean(text: str) -> str:
+    return _OWN_MENTION_RE.sub("", text).strip()
+
+
+def _route(text_low: str) -> str:
+    parts = text_low.split()
+    if not parts:
+        return ""
+    if len(parts) >= 2:
+        two = " ".join(parts[:2])
+        if two in ROUTE:
+            return two
+    return parts[0]
 
 
 def on_signal(signum, frame):
@@ -151,33 +175,37 @@ def on_signal(signum, frame):
 signal.signal(signal.SIGTERM, on_signal)
 signal.signal(signal.SIGINT, on_signal)
 
-logging.info("🚀 Бот запущен (group_id=%s)", GROUP_ID)
+# Кэш известных чатов — чтобы не делать INSERT/commit на каждое сообщение
+_known_chats = set()
+cur.execute("SELECT peer_id FROM chats")
+_known_chats.update(r[0] for r in cur.fetchall())
 
-
-def _route(text_low):
-    parts = text_low.split()
-    if not parts:
-        return ""
-    if len(parts) >= 2:
-        two = " ".join(parts[:2])
-        if two in ROUTE:
-            return two
-    return parts[0]
-
+logging.info("🚀 Бот запущен (group_id=%s, chats=%s)", GROUP_ID, len(_known_chats))
 
 while True:
     try:
         for event in lp.listen():
             if event.type != VkBotEventType.MESSAGE_NEW:
                 continue
+
+            _t0 = time.time()
             msg = event.object.message
             peer_id = msg["peer_id"]
             from_id = msg["from_id"]
-            text = msg.get("text", "").strip()
+
+            raw_text = msg.get("text", "").strip()
+            text = _clean(raw_text)
+            if text != raw_text:
+                try:
+                    msg["text"] = text
+                except Exception:
+                    pass
             low = text.lower()
 
-            cur.execute("INSERT OR IGNORE INTO chats (peer_id) VALUES (?)", (peer_id,))
-            conn.commit()
+            if peer_id not in _known_chats:
+                cur.execute("INSERT OR IGNORE INTO chats (peer_id) VALUES (?)", (peer_id,))
+                conn.commit()
+                _known_chats.add(peer_id)
 
             if is_gbanned(from_id):
                 try_delete(vk, msg["id"])
@@ -203,6 +231,9 @@ while True:
                     handler(vk, msg, peer_id, from_id)
                 except Exception as e:
                     logging.exception("Handler %s failed: %s", cmd, e)
+                _dt = time.time() - _t0
+                if _dt > 0.5:
+                    logging.warning("SLOW handler cmd=%s took %.2fs", cmd, _dt)
                 continue
 
             if rp.try_handle(vk, msg, peer_id, from_id):
