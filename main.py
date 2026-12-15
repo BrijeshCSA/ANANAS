@@ -1,6 +1,5 @@
 import os
 
-# Запасные значения на случай, если не заданы в Bothost
 os.environ.setdefault("GROUP_ID", "244238672")
 os.environ.setdefault("CONFIRMATION_CODE", "52a99a89")
 os.environ.setdefault("SECRET_KEY", "aaQ13axAPQEcczQa")
@@ -64,14 +63,14 @@ SECRET_KEY = os.getenv("SECRET_KEY", "aaQ13axAPQEcczQa")
 
 try:
     if not check_token():
-        logging.warning("⚠️ Токен не прошёл проверку, но веб-сервер запускается")
+        logging.warning("⚠️ Токен не прошёл проверку, но сервер запускается")
 except Exception as e:
-    logging.warning("⚠️ Ошибка проверки токена: %s", e)
+    logging.warning("⚠️ Проверка токена: %s", e)
 
 vk_session = vk_api.VkApi(token=BOT_TOKEN)
 vk = vk_session.get_api()
 
-db_lock = threading.Lock()
+msg_lock = threading.Lock()
 _known_chats = set()
 
 
@@ -85,80 +84,80 @@ def _cmd_id(vk_, msg, peer_id, from_id):
 
 
 ROUTE = {
-    "/id":    _cmd_id,
-    "/help":  cmd_help,
+    "/id": _cmd_id,
+    "/help": cmd_help,
     "/помощь": cmd_help,
 
-    "/мут":      cmd_mute,      "/mute":     cmd_mute,
-    "/unmute":   cmd_unmute,
-    "/warn":     cmd_warn,      "/варн":     cmd_warn,
-    "/warns":    cmd_warns,
-    "/kick":     cmd_kick,      "/кик":      cmd_kick,
-    "/ban":      cmd_ban,       "/бан":      cmd_ban,
-    "/unban":    cmd_unban,     "/разбан":   cmd_unban,
-    "/gban":     cmd_gban,      "/гбан":     cmd_gban,
-    "/clear":    cmd_clear,     "/очистить": cmd_clear,
-    "/zov":      cmd_zov,       "/зов":      cmd_zov,
-    "/off":      cmd_off,
-    "/start":    cmd_start,     "/старт":    cmd_start,
-    "/rules":    cmd_rules,     "/правила":  cmd_rules,
+    "/мут": cmd_mute, "/mute": cmd_mute,
+    "/unmute": cmd_unmute,
+    "/warn": cmd_warn, "/варн": cmd_warn,
+    "/warns": cmd_warns,
+    "/kick": cmd_kick, "/кик": cmd_kick,
+    "/ban": cmd_ban, "/бан": cmd_ban,
+    "/unban": cmd_unban, "/разбан": cmd_unban,
+    "/gban": cmd_gban, "/гбан": cmd_gban,
+    "/clear": cmd_clear, "/очистить": cmd_clear,
+    "/zov": cmd_zov, "/зов": cmd_zov,
+    "/off": cmd_off,
+    "/start": cmd_start, "/старт": cmd_start,
+    "/rules": cmd_rules, "/правила": cmd_rules,
     "/setrules": cmd_setrules,
 
-    "/staff":   cmd_staff,      "/стафф":  cmd_staff,
-    "/gstaff":  cmd_gstaff,
-    "/roles":   cmd_roles,      "/звания": cmd_roles,
-    "/grole":   cmd_grole,
+    "/staff": cmd_staff, "/стафф": cmd_staff,
+    "/gstaff": cmd_gstaff,
+    "/roles": cmd_roles, "/звания": cmd_roles,
+    "/grole": cmd_grole,
     "/setrank": cmd_set_chat_rank,
 
     "/createpromo": cmd_createpromo,
-    "/promo":       cmd_promo,
+    "/promo": cmd_promo,
 
-    "/admin":           admin_panel.cmd_admin,
-    "/admin_chats":     admin_panel.cmd_admin_chats,
-    "/admin_gbans":     admin_panel.cmd_admin_gbans,
-    "/admin_unban":     admin_panel.cmd_admin_unban,
+    "/admin": admin_panel.cmd_admin,
+    "/admin_chats": admin_panel.cmd_admin_chats,
+    "/admin_gbans": admin_panel.cmd_admin_gbans,
+    "/admin_unban": admin_panel.cmd_admin_unban,
     "/admin_broadcast": admin_panel.cmd_admin_broadcast,
 
-    "/баланс":  cmd_balance,    "/bal":   cmd_balance,
-    "/daily":   cmd_daily,      "/дейли": cmd_daily,
-    "/работа":  cmd_work,       "/work":  cmd_work,
+    "/баланс": cmd_balance, "/bal": cmd_balance,
+    "/daily": cmd_daily, "/дейли": cmd_daily,
+    "/работа": cmd_work, "/work": cmd_work,
     "/перевод": cmd_transfer,
-    "/приз":    cmd_prize,
-    "/бонус":   cmd_sub_bonus,
+    "/приз": cmd_prize,
+    "/бонус": cmd_sub_bonus,
 
-    "/магазин":          cmd_shop,
-    "/магазин техника":  cmd_shop_tech,
-    "/магазин авто":     cmd_shop_cars,
-    "/магазин дома":     cmd_shop_houses,
-    "/магазин бизнес":   cmd_shop_business,
-    "/купить":           cmd_buy,
-    "/продать":          cmd_sell,
-    "/инв":              cmd_inventory,
-    "/установить":       cmd_install,
-    "/снять":            cmd_uninstall,
+    "/магазин": cmd_shop,
+    "/магазин техника": cmd_shop_tech,
+    "/магазин авто": cmd_shop_cars,
+    "/магазин дома": cmd_shop_houses,
+    "/магазин бизнес": cmd_shop_business,
+    "/купить": cmd_buy,
+    "/продать": cmd_sell,
+    "/инв": cmd_inventory,
+    "/установить": cmd_install,
+    "/снять": cmd_uninstall,
 
-    "/дом":     cmd_house,
-    "/бизнес":  cmd_business,
-    "/казино":  cmd_casino,
-    "/машина":  cmd_car,
+    "/дом": cmd_house,
+    "/бизнес": cmd_business,
+    "/казино": cmd_casino,
+    "/машина": cmd_car,
 
-    "/задания":          cmd_tasks,       "/tasks":   cmd_tasks,
-    "/задание":          cmd_claim_tasks,
-    "/задание забрать":  cmd_claim_tasks,
-    "/недельные":        cmd_weeklies,    "/weeklies": cmd_weeklies,
-    "/недзадание":       cmd_claim_weekly,
-    "/квест":            cmd_quest,       "/quest":   cmd_quest,
-    "/забратьквест":     cmd_claim_quest,
-    "/квест забрать":    cmd_claim_quest,
+    "/задания": cmd_tasks, "/tasks": cmd_tasks,
+    "/задание": cmd_claim_tasks,
+    "/задание забрать": cmd_claim_tasks,
+    "/недельные": cmd_weeklies, "/weeklies": cmd_weeklies,
+    "/недзадание": cmd_claim_weekly,
+    "/квест": cmd_quest, "/quest": cmd_quest,
+    "/забратьквест": cmd_claim_quest,
+    "/квест забрать": cmd_claim_quest,
 
-    "/профиль":    cmd_profile,      "/profile":   cmd_profile,
-    "/кто":        cmd_profile,
-    "/топ":        cmd_top_balance,
-    "/топквесты":  cmd_top_quests,
+    "/профиль": cmd_profile, "/profile": cmd_profile,
+    "/кто": cmd_profile,
+    "/топ": cmd_top_balance,
+    "/топквесты": cmd_top_quests,
     "/топ неделя": cmd_top_weekly,
-    "/топнеделя":  cmd_top_weekly,
+    "/топнеделя": cmd_top_weekly,
     "/топ казино": cmd_top_casino,
-    "/топказино":  cmd_top_casino,
+    "/топказино": cmd_top_casino,
 }
 
 _OWN_MENTION_RE = re.compile(
@@ -180,7 +179,7 @@ def _route(text_low: str) -> str:
     return parts[0]
 
 
-def handle_message(msg):
+def _handle_message_inner(msg):
     _t0 = time.time()
     peer_id = msg["peer_id"]
     from_id = msg["from_id"]
@@ -190,26 +189,27 @@ def handle_message(msg):
     msg["text"] = text
     low = text.lower()
 
-    with db_lock:
-        if peer_id not in _known_chats:
-            cur.execute("INSERT OR IGNORE INTO chats (peer_id) VALUES (?)", (peer_id,))
-            conn.commit()
-            _known_chats.add(peer_id)
+    logging.info("MSG peer=%s from=%s text=%r", peer_id, from_id, text[:80])
 
-        if is_gbanned(from_id):
-            try_delete(vk, msg["id"])
-            return
+    if peer_id not in _known_chats:
+        cur.execute("INSERT OR IGNORE INTO chats (peer_id) VALUES (?)", (peer_id,))
+        conn.commit()
+        _known_chats.add(peer_id)
 
-        cmd = _route(low)
+    if is_gbanned(from_id):
+        try_delete(vk, msg["id"])
+        return
 
-        cur.execute("SELECT bot_enabled FROM chats WHERE peer_id=?", (peer_id,))
-        row = cur.fetchone()
-        if row and row[0] == 0 and cmd not in ("/start", "/старт"):
-            return
+    cmd = _route(low)
 
-        if is_muted(peer_id, from_id):
-            try_delete(vk, msg["id"])
-            return
+    cur.execute("SELECT bot_enabled FROM chats WHERE peer_id=?", (peer_id,))
+    row = cur.fetchone()
+    if row and row[0] == 0 and cmd not in ("/start", "/старт"):
+        return
+
+    if is_muted(peer_id, from_id):
+        try_delete(vk, msg["id"])
+        return
 
     if not low.startswith("/") and not low.startswith("!"):
         track_event(from_id, "message", 1)
@@ -218,8 +218,8 @@ def handle_message(msg):
     if handler:
         try:
             handler(vk, msg, peer_id, from_id)
-        except Exception as e:
-            logging.exception("Handler %s failed: %s", cmd, e)
+        except Exception:
+            logging.exception("Handler %s failed", cmd)
         dt = time.time() - _t0
         if dt > 0.5:
             logging.warning("SLOW handler cmd=%s took %.2fs", cmd, dt)
@@ -230,6 +230,14 @@ def handle_message(msg):
 
     if low.startswith("/"):
         custom_cmd.try_handle(vk, msg, peer_id, from_id)
+
+
+def handle_message(msg):
+    with msg_lock:
+        try:
+            _handle_message_inner(msg)
+        except Exception:
+            logging.exception("handle_message failed")
 
 
 @app.route("/", methods=["GET"])
@@ -247,13 +255,14 @@ def callback():
         return "forbidden", 403
 
     etype = data.get("type")
+    logging.info("CALLBACK type=%s", etype)
 
     if etype == "confirmation":
         return CONFIRMATION_CODE, 200
 
     if etype == "message_new":
         msg = data.get("object", {}).get("message")
-        if msg:
+        if msg and not msg.get("out"):
             threading.Thread(target=handle_message, args=(msg,), daemon=True).start()
 
     return "ok", 200
