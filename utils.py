@@ -84,13 +84,35 @@ _names_cache = {}
 def user_name(vk, uid: int) -> str:
     if uid in _names_cache:
         return _names_cache[uid]
-    try:
-        u = vk.users.get(user_ids=uid, fields="first_name,last_name")[0]
-        n = f"{u['first_name']} {u['last_name']}".strip()
-    except Exception:
-        n = f"id{uid}"
-    _names_cache[uid] = n
-    return n
+    return user_names(vk, [uid]).get(uid, f"id{uid}")
+
+
+def user_names(vk, uids) -> dict:
+    """Возвращает {uid: 'Имя Фамилия'}, делая максимум 1 HTTP-запрос."""
+    clean = []
+    for u in uids:
+        try:
+            iu = int(u)
+        except (TypeError, ValueError):
+            continue
+        if iu > 0:
+            clean.append(iu)
+
+    uncached = [u for u in clean if u not in _names_cache]
+    if uncached:
+        try:
+            users = vk.users.get(
+                user_ids=",".join(map(str, uncached)),
+                fields="first_name,last_name",
+            )
+            for u in users:
+                _names_cache[u["id"]] = f"{u['first_name']} {u['last_name']}".strip()
+        except Exception as e:
+            logging.warning("user_names fail: %s", e)
+            for u in uncached:
+                _names_cache.setdefault(u, f"id{u}")
+
+    return {u: _names_cache.get(u, f"id{u}") for u in clean}
 
 
 def punishment_card(action, actor, target, reason="", duration=""):
