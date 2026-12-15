@@ -3,9 +3,18 @@ import sys
 import logging
 import vk_api
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-GROUP_ID_RAW = os.getenv("GROUP_ID", "0")
+# ── ВПИШИ СВОЙ VK ID СЮДА (можно несколько через запятую) ───
+OWNER_IDS = {200008189766}
+# ────────────────────────────────────────────────────────────
 
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+if not BOT_TOKEN:
+    for _k in ("VK_TOKEN", "TOKEN", "ACCESS_TOKEN", "VK_ACCESS_TOKEN"):
+        if os.getenv(_k):
+            BOT_TOKEN = os.getenv(_k)
+            break
+
+GROUP_ID_RAW = os.getenv("GROUP_ID", "244238672")
 if not BOT_TOKEN:
     sys.exit("❌ BOT_TOKEN не задан в переменных окружения Bothost")
 
@@ -15,10 +24,18 @@ except ValueError:
     sys.exit(f"❌ GROUP_ID должен быть числом, получено: {GROUP_ID_RAW!r}")
 
 if GROUP_ID <= 0:
-    sys.exit("❌ GROUP_ID не задан. Укажите ID сообщества в Bothost")
+    sys.exit("❌ GROUP_ID не задан")
 
 LOG_PEER_ID = int(os.getenv("LOG_PEER_ID", "0") or 0)
-ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
+
+_raw_admins = ",".join([
+    os.getenv("ADMIN_IDS", ""),
+    os.getenv("ADMIN_ID", ""),
+    os.getenv("OWNER_ID", ""),
+    os.getenv("OWNER_IDS", ""),
+])
+ADMIN_IDS = {int(x.strip()) for x in _raw_admins.split(",") if x.strip().isdigit()}
+ADMIN_IDS.update(OWNER_IDS)
 
 
 def check_token() -> bool:
