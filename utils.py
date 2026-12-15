@@ -1,5 +1,6 @@
 import re
 import time
+import random
 import logging
 from collections import defaultdict
 import vk_api
@@ -8,19 +9,22 @@ _buckets = defaultdict(list)
 
 
 def rate_ok(user_id: int, limit: int = 3, window: int = 10) -> bool:
-    now = time.time()
-    _buckets[user_id] = [t for t in _buckets[user_id] if now - t < window]
-    if len(_buckets[user_id]) >= limit:
-        return False
-    _buckets[user_id].append(now)
+    # Лимит отключён — всегда разрешаем
     return True
 
 
 def send(vk, peer_id, message, **kw):
-    try:
-        vk.messages.send(peer_id=peer_id, message=message, random_id=0, **kw)
-    except vk_api.VkApiError as e:
-        logging.warning("send fail peer=%s: %s", peer_id, e)
+    for attempt in range(2):
+        try:
+            kw["random_id"] = random.randint(1, 2**31 - 1)
+            vk.messages.send(peer_id=peer_id, message=message, **kw)
+            return
+        except vk_api.VkApiError as e:
+            logging.warning("send fail peer=%s attempt=%s: %s", peer_id, attempt, e)
+            if e.code == 9:
+                time.sleep(1)
+                continue
+            return
 
 
 def try_delete(vk, message_id):
