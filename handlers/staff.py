@@ -71,7 +71,7 @@ def cmd_grole(vk, msg, peer_id, from_id):
 
 
 def cmd_set_chat_rank(vk, msg, peer_id, from_id):
-    if get_chat_rank(peer_id, from_id) < 50:
+    if get_chat_rank(peer_id, from_id) < 50 and get_global_rank(from_id) < 90:
         return send(vk, peer_id, "⛔ Требуется Админ+ в беседе (50)")
     p = parse_args(msg, with_target=True)
     if not p["target"] or not p["args"]:
@@ -83,3 +83,30 @@ def cmd_set_chat_rank(vk, msg, peer_id, from_id):
         return send(vk, peer_id, "⛔ Нельзя изменить равного или высшего")
     set_chat_rank(peer_id, p["target"], role)
     send(vk, peer_id, f"✅ {user_name(vk, p['target'])} → {rank_name(role)} (в этой беседе)")
+
+
+def cmd_bind_chat(vk, msg, peer_id, from_id):
+    if peer_id < 2_000_000_000:
+        return send(vk, peer_id, "❌ Эта команда только для групповой беседы")
+
+    cur.execute("SELECT owner_id FROM chats WHERE peer_id=?", (peer_id,))
+    row = cur.fetchone()
+    current_owner = row[0] if row else None
+
+    actor_rank = effective_rank(peer_id, from_id)
+    if current_owner and current_owner != from_id and actor_rank < 90:
+        return send(vk, peer_id, "⛔ Беседа уже привязана к другому владельцу")
+
+    cur.execute(
+        "INSERT INTO chats (peer_id, owner_id, bot_enabled) VALUES (?,?,1) "
+        "ON CONFLICT(peer_id) DO UPDATE SET owner_id=excluded.owner_id, bot_enabled=1",
+        (peer_id, from_id),
+    )
+    set_chat_rank(peer_id, from_id, 100)
+    conn.commit()
+    send(
+        vk, peer_id,
+        f"✅ Беседа привязана.\n"
+        f"👑 Владелец беседы: {user_name(vk, from_id)}\n"
+        f"🆔 peer_id: {peer_id}",
+    )
