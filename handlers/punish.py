@@ -1,10 +1,11 @@
 import time
 from vk_api.exceptions import ApiError
+from config import ADMIN_IDS
 from database import conn, cur
 from ranks import rank_name
 from utils import (
     send, try_delete, parse_args, parse_duration, format_duration,
-    user_name, user_names, punishment_card, rate_ok,
+    user_name, punishment_card, rate_ok,
 )
 from logger import log_punishment
 
@@ -25,6 +26,11 @@ def set_chat_rank(peer_id, user_id, rank):
 
 
 def get_global_rank(user_id):
+    try:
+        if int(user_id) in ADMIN_IDS:
+            return 100
+    except Exception:
+        pass
     cur.execute("SELECT global_rank FROM users WHERE user_id=?", (user_id,))
     r = cur.fetchone()
     return r[0] if r else 0
@@ -35,8 +41,6 @@ def effective_rank(peer_id, user_id):
 
 
 def can_act_on(actor, target, peer_id, min_rank):
-    if rate_ok(actor) is False:
-        return False, "⏳ Слишком много действий, подождите"
     a = effective_rank(peer_id, actor)
     t = effective_rank(peer_id, target)
     if a < min_rank:
@@ -84,9 +88,8 @@ def cmd_mute(vk, msg, peer_id, from_id):
     if "reply_message" in msg:
         try_delete(vk, msg["reply_message"]["id"])
 
-    names = user_names(vk, [from_id, target])
     card = punishment_card(
-        "МУТ", names[from_id], names[target],
+        "МУТ", user_name(vk, from_id), user_name(vk, target),
         reason, format_duration(duration),
     )
     send(vk, peer_id, card)
@@ -128,7 +131,6 @@ def cmd_warn(vk, msg, peer_id, from_id):
         (peer_id, target),
     )
     count = cur.fetchone()[0]
-    names = user_names(vk, [from_id, target])
 
     if count >= 3:
         until = int(time.time()) + 3600
@@ -137,20 +139,17 @@ def cmd_warn(vk, msg, peer_id, from_id):
                ON CONFLICT(peer_id, user_id) DO UPDATE SET muted_until=excluded.muted_until""",
             (peer_id, target, until),
         )
-        cur.execute(
-            "DELETE FROM warnings WHERE peer_id=? AND user_id=?",
-            (peer_id, target),
-        )
+        cur.execute("DELETE FROM warnings WHERE peer_id=? AND user_id=?", (peer_id, target))
         conn.commit()
         return send(
             vk, peer_id,
             punishment_card(
-                "МУТ (3/3 варна)", names[from_id], names[target],
-                reason, "1 час",
+                "МУТ (3/3 варна)", user_name(vk, from_id),
+                user_name(vk, target), reason, "1 час",
             ),
         )
 
-    card = punishment_card("ПРЕДУПРЕЖДЕНИЕ", names[from_id], names[target], reason)
+    card = punishment_card("ПРЕДУПРЕЖДЕНИЕ", user_name(vk, from_id), user_name(vk, target), reason)
     send(vk, peer_id, f"{card}\n📊 Варнов: {count}/3")
     log_punishment(vk, f"WARN peer={peer_id}\n{card}")
 
@@ -189,9 +188,8 @@ def cmd_kick(vk, msg, peer_id, from_id):
     if not ok:
         return send(vk, peer_id, err)
     reason = " ".join(args) if args else "не указана"
-    names = user_names(vk, [from_id, target])
     if _kick(vk, peer_id, target):
-        card = punishment_card("КИК", names[from_id], names[target], reason)
+        card = punishment_card("КИК", user_name(vk, from_id), user_name(vk, target), reason)
         send(vk, peer_id, card)
         log_punishment(vk, f"KICK peer={peer_id}\n{card}")
     else:
@@ -212,8 +210,7 @@ def cmd_ban(vk, msg, peer_id, from_id):
     )
     conn.commit()
     _kick(vk, peer_id, target)
-    names = user_names(vk, [from_id, target])
-    card = punishment_card("БАН (в беседе)", names[from_id], names[target], reason)
+    card = punishment_card("БАН (в беседе)", user_name(vk, from_id), user_name(vk, target), reason)
     send(vk, peer_id, card)
     log_punishment(vk, f"BAN peer={peer_id}\n{card}")
 
@@ -227,7 +224,7 @@ def cmd_unban(vk, msg, peer_id, from_id):
         (peer_id, target),
     )
     conn.commit()
-    send(vk, peer_id, f"✅ {user_name(vk, target)} разбанен (может вернуться)")
+    send(vk, peer_id, f"✅ {user_name(vk, target)} разбанен")
 
 
 _gban_cache = {}
@@ -276,9 +273,8 @@ def cmd_gban(vk, msg, peer_id, from_id):
         if _kick(vk, p, target):
             kicked += 1
 
-    names = user_names(vk, [from_id, target])
     card = punishment_card(
-        "ГЛОБАЛЬНЫЙ БАН", names[from_id], names[target],
+        "ГЛОБАЛЬНЫЙ БАН", user_name(vk, from_id), user_name(vk, target),
         reason, f"кик из {kicked} бесед",
     )
     send(vk, peer_id, card)
