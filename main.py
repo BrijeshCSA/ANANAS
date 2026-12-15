@@ -1,7 +1,6 @@
 import os
 import sys
 
-# Автопоиск токена в переменных окружения Bothost
 if not os.getenv("BOT_TOKEN"):
     for k, v in list(os.environ.items()):
         if not v:
@@ -27,7 +26,6 @@ from flask import Flask, request
 
 socket.setdefaulttimeout(10)
 
-# ── Потокобезопасный курсор для SQLite ───────────────────────
 import database
 
 
@@ -73,7 +71,6 @@ except Exception as e:
     logging.warning("⚠️ Проверка токена: %s", e)
 
 
-# ── Безопасная отправка без блокировки потоков ───────────────
 _send_lock = threading.Lock()
 _last_send = {}
 
@@ -146,7 +143,6 @@ def safe_try_delete(vk_obj, message_id):
     threading.Thread(target=_del, daemon=True).start()
 
 
-# ── Обёртка vk, чтобы любые прямые вызовы send/delete не вешали поток ──
 class _SafeMessages:
     def __init__(self, orig):
         self._orig = orig
@@ -180,7 +176,6 @@ class SafeVk:
 
 vk = SafeVk(_raw_vk)
 
-# Подменяем utils до импорта обработчиков
 import utils as _utils
 _utils.send = safe_send
 _utils.user_name = safe_user_name
@@ -188,7 +183,6 @@ _utils.user_names = safe_user_names
 _utils.try_delete = safe_try_delete
 _utils.rate_ok = lambda *a, **kw: True
 
-# ── Импорт обработчиков ──────────────────────────────────────
 from handlers.help import cmd_help
 from handlers.punish import (
     is_muted, is_gbanned, cmd_mute, cmd_unmute, cmd_warn, cmd_warns,
@@ -198,7 +192,7 @@ from handlers.moderation import (
     cmd_clear, cmd_zov, cmd_off, cmd_start, cmd_rules, cmd_setrules,
 )
 from handlers.staff import (
-    cmd_staff, cmd_gstaff, cmd_roles, cmd_grole, cmd_set_chat_rank,
+    cmd_staff, cmd_gstaff, cmd_roles, cmd_grole, cmd_set_chat_rank, cmd_bind_chat,
 )
 from handlers.promos import cmd_createpromo, cmd_promo
 from handlers.economy import cmd_balance, cmd_daily, cmd_work, cmd_transfer
@@ -219,9 +213,8 @@ from handlers.profile import cmd_profile
 from handlers.leaderboard import (
     cmd_top_balance, cmd_top_quests, cmd_top_weekly, cmd_top_casino,
 )
-from handlers import admin_panel, rp, custom_cmd
+from handlers import admin_panel, rp, custom_cmd, pools
 
-# Дополнительно патчим send/user_name во всех загруженных модулях handlers
 for _mod_name, _mod in list(sys.modules.items()):
     if _mod_name.startswith("handlers"):
         if hasattr(_mod, "send"):
@@ -252,6 +245,10 @@ ROUTE = {
     "/id": _cmd_id,
     "/help": cmd_help,
     "/помощь": cmd_help,
+
+    "/привязать": cmd_bind_chat,
+    "/владелец": cmd_bind_chat,
+    "/пул": pools.cmd_pool,
 
     "/мут": cmd_mute, "/mute": cmd_mute,
     "/unmute": cmd_unmute,
