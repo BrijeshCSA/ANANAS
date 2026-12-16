@@ -1,5 +1,14 @@
 import os
 import sys
+import re
+import time
+import random
+import socket
+import queue
+import logging
+import sqlite3
+import threading
+import concurrent.futures
 
 if not os.getenv("BOT_TOKEN"):
     for k, v in list(os.environ.items()):
@@ -13,18 +22,106 @@ os.environ.setdefault("GROUP_ID", "244238672")
 os.environ.setdefault("CONFIRMATION_CODE", "fb827ba1")
 os.environ.setdefault("SECRET_KEY", "aaQ13axAPQEcczQa")
 
-import re
-import time
-import random
-import socket
-import logging
-import threading
-import concurrent.futures
+socket.setdefaulttimeout(15)
+
+# ── Потокобезопасная БД: своё соединение и курсор на каждый поток ──
+import database
+
+try:
+    DB_PATH = str(getattr(database, "DB_PATH", "") or "")
+except Exception:
+    DB_PATH = ""
+if not DB_PATH:
+    try:
+        row = database.conn.execute("PRAGMA database_list").fetchone()
+        DB_PATH = row[2] if row and len(row) > 2 and row[2] else "/app/data/bot.db"
+    except Exception:
+        DB_PATH = "/app/data/bot.db"
+
+try:
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+except Exception:
+    pass
+
+_db_local = threading.local()
+
+
+def _get_db():
+    conn = getattr(_db_local, "conn", None)
+    if conn is None:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=30)
+        try:
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+        except Exception:
+            pass
+        _db_local.conn = conn
+        _db_local.cur = conn.cursor()
+    return _db_local.conn, _db_local.cur
+
+
+class DBConnProxy:
+    def commit(self):
+        c, _ = _get_db()
+        return c.commit()
+
+    def cursor(self):
+        c, _ = _get_db()
+        return c.cursor()
+
+    def close(self):
+        pass
+
+    def execute(self, *a, **kw):
+        c, _ = _get_db()
+        return c.execute(*a, **kw)
+
+    def __getattr__(self, name):
+        c, _ = _get_db()
+        return getattr(c, name)
+
+
+class DBCursorProxy:
+    def execute(self, *a, **kw):
+        _, cur = _get_db()
+        return cur.execute(*a, **kw)
+
+    def executemany(self, *a, **kw):
+        _, cur = _get_db()
+        return cur.executemany(*a, **kw)
+
+    def executescript(self, *a, **kw):
+        _, cur = _get_db()
+        return cur.executescript(*a, **kw)
+
+    def fetchone(self):
+        _, cur = _get_db()
+        return cur.fetchone()
+
+    def fetchall(self):
+        _, cur = _get_db()
+        return cur.fetchall()
+
+    def fetchmany(self, *a, **kw):
+        _, cur = _get_db()
+        return cur.fetchmany(*a, **kw)
+
+    @property
+    def lastrowid(self):
+        _, cur = _get_db()
+        return cur.lastrowid
+
+    def __getattr__(self, name):
+        _, cur = _get_db()
+        return getattr(cur, name)
+
+
+database.conn = DBConnProxy()
+database.cur = DBCursorProxy()
 
 import vk_api
 from flask import Flask, request
-
-socket.setdefaulttimeout(15)
 
 from config import BOT_TOKEN, GROUP_ID, check_token
 from database import conn, cur
@@ -33,7 +130,7 @@ from logger import setup
 setup()
 
 try:
-    cur.execute("PRAGMA busy_timeout=30000")
+    conn.commit()
 except Exception:
     pass
 
@@ -54,74 +151,64 @@ except Exception as e:
     logging.warning("⚠️ Проверка токена: %s", e)
 
 
-# ── Отправка: отдельный поток на сообщение + пауза 0.9с на чат ─
-_send_lock = threading.Lock()
-_last_send = {}
+# ── Очередь отправки: свой воркер на каждый чат (интервал 1.15 сек) ──
+_peer_queues = {}
+_peer_queues_lock = threading.Lock()
+
+
+def _peer_worker(peer_id: int):
+    while True:
+        with _peer_queues_lock:
+            q = _peer_queues.get(peer_id)
+        if q is None:
+            return
+        try:
+            message, kw = q.get(timeout=60)
+        except queue.Empty:
+            with _peer_queues_lock:
+                q2 = _peer_queues.get(peer_id)
+                if q2 is q and q.empty():
+                    _peer_queues.pop(peer_id, None)
+                    return
+            continue
+        try:
+            kw2 = dict(kw)
+            kw2.pop("peer_id", None)
+            kw2.pop("message", None)
+            for attempt in range(4):
+                try:
+                    kw2["random_id"] = random.randint(1, 2_147_483_647)
+                    _raw_vk.messages.send(peer_id=peer_id, message=message, **kw2)
+                    break
+                except vk_api.VkApiError as e:
+                    code = getattr(e, "code", None)
+                    logging.warning("VK send error peer=%s attempt=%s code=%s: %s", peer_id, attempt, code, e)
+                    if code in (6, 9, 10):
+                        time.sleep(1.2 + attempt * 0.5)
+                        continue
+                    break
+                except Exception as e:
+                    logging.warning("VK send fail peer=%s: %s", peer_id, e)
+                    break
+        finally:
+            q.task_done()
+            time.sleep(1.15)
+
+
+def _enqueue_send(peer_id: int, message: str, kw: dict):
+    peer_id = int(peer_id)
+    with _peer_queues_lock:
+        q = _peer_queues.get(peer_id)
+        if q is None:
+            q = queue.Queue()
+            _peer_queues[peer_id] = q
+            threading.Thread(target=_peer_worker, args=(peer_id,), daemon=True).start()
+        q.put((str(message), dict(kw)))
 
 
 def safe_send(vk_obj, peer_id, message, **kw):
-    peer_id = int(peer_id)
-    message = str(message)
-    kw2 = dict(kw)
-    kw2.pop("peer_id", None)
-    kw2.pop("message", None)
-    kw2["random_id"] = random.randint(1, 2_147_483_647)
-
-    def _do():
-        try:
-            # ждём свою очередь на этот чат, не блокируя другие чаты
-            while True:
-                with _send_lock:
-                    now = time.time()
-                    last = _last_send.get(peer_id, 0)
-                    wait = 0.9 - (now - last)
-                    if wait <= 0:
-                        _last_send[peer_id] = now
-                        break
-                time.sleep(min(wait, 0.2))
-
-            for attempt in range(3):
-                try:
-                    _raw_vk.messages.send(peer_id=peer_id, message=message, **kw2)
-                    return
-                except vk_api.VkApiError as e:
-                    code = getattr(e, "code", None)
-                    logging.warning("VK send error attempt=%s code=%s: %s", attempt, code, e)
-                    if code in (6, 9, 10):
-                        time.sleep(0.8)
-                        continue
-                    return
-                except Exception as e:
-                    logging.warning("VK send fail: %s", e)
-                    return
-        except Exception:
-            logging.exception("safe_send thread error")
-
-    threading.Thread(target=_do, daemon=True).start()
+    _enqueue_send(int(peer_id), str(message), kw)
     return 1
-
-
-# ── Имена пользователей (без сетевых блокировок) ─────────────
-_names_cache = {}
-_names_lock = threading.Lock()
-
-
-def safe_user_names(vk_obj, uids):
-    res = {}
-    for u in uids:
-        try:
-            iu = int(u)
-        except Exception:
-            continue
-        with _names_lock:
-            if iu not in _names_cache:
-                _names_cache[iu] = f"id{iu}"
-            res[iu] = _names_cache[iu]
-    return res
-
-
-def safe_user_name(vk_obj, uid):
-    return safe_user_names(vk_obj, [uid]).get(uid, f"id{uid}")
 
 
 def safe_try_delete(vk_obj, message_id):
@@ -133,7 +220,49 @@ def safe_try_delete(vk_obj, message_id):
     threading.Thread(target=_del, daemon=True).start()
 
 
-# ── Обёртка vk ───────────────────────────────────────────────
+_names_cache = {}
+_names_lock = threading.Lock()
+
+
+def safe_user_names(vk_obj, uids):
+    res = {}
+    to_fetch = []
+    for u in uids:
+        try:
+            iu = int(u)
+        except Exception:
+            continue
+        if iu <= 0:
+            continue
+        with _names_lock:
+            if iu in _names_cache:
+                res[iu] = _names_cache[iu]
+            else:
+                to_fetch.append(iu)
+    if to_fetch:
+        try:
+            raw_users = _raw_vk.users.get(
+                user_ids=",".join(map(str, to_fetch)),
+                fields="first_name,last_name",
+            )
+            with _names_lock:
+                for u in raw_users:
+                    nm = f"{u['first_name']} {u['last_name']}".strip()
+                    _names_cache[u["id"]] = nm
+                    res[u["id"]] = nm
+        except Exception as e:
+            logging.warning("users.get fail: %s", e)
+        with _names_lock:
+            for iu in to_fetch:
+                if iu not in res:
+                    res[iu] = _names_cache.get(iu, f"id{iu}")
+    return res
+
+
+def safe_user_name(vk_obj, uid):
+    return safe_user_names(vk_obj, [uid]).get(uid, f"id{uid}")
+
+
 class _SafeMessages:
     def __init__(self, orig):
         self._orig = orig
@@ -338,17 +467,15 @@ def _route(text_low: str) -> str:
 
 
 def _register_bg(peer_id, from_id):
-    def _do():
-        try:
-            cur.execute("INSERT OR IGNORE INTO chats (peer_id) VALUES (?)", (peer_id,))
-            cur.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (from_id,))
-            conn.commit()
-        except Exception:
-            logging.exception("register chat/user failed")
-    threading.Thread(target=_do, daemon=True).start()
+    try:
+        cur.execute("INSERT OR IGNORE INTO chats (peer_id) VALUES (?)", (peer_id,))
+        cur.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (from_id,))
+        conn.commit()
+    except Exception:
+        logging.exception("register chat/user failed")
 
 
-executor = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+executor = concurrent.futures.ThreadPoolExecutor(max_workers=32)
 
 
 def process_message(msg):
