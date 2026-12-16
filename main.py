@@ -10,11 +10,12 @@ if not os.getenv("BOT_TOKEN"):
             break
 
 os.environ.setdefault("GROUP_ID", "244238672")
-os.environ.setdefault("CONFIRMATION_CODE", "a03aa070")
+os.environ.setdefault("CONFIRMATION_CODE", "fb827ba1")
 os.environ.setdefault("SECRET_KEY", "aaQ13axAPQEcczQa")
 
 import re
 import time
+import heapq
 import random
 import socket
 import logging
@@ -24,8 +25,9 @@ import concurrent.futures
 import vk_api
 from flask import Flask, request
 
-socket.setdefaulttimeout(10)
+socket.setdefaulttimeout(15)
 
+# ── Потокобезопасный курсор для SQLite (ДО импорта handlers) ─
 import database
 
 
@@ -54,9 +56,14 @@ from logger import setup
 
 setup()
 
+try:
+    cur.execute("PRAGMA busy_timeout=30000")
+except Exception:
+    pass
+
 app = Flask(__name__)
 
-CONFIRMATION_CODE = os.getenv("CONFIRMATION_CODE", "a03aa070")
+CONFIRMATION_CODE = os.getenv("CONFIRMATION_CODE", "fb827ba1")
 SECRET_KEY = os.getenv("SECRET_KEY", "aaQ13axAPQEcczQa")
 
 vk_session = vk_api.VkApi(token=BOT_TOKEN or "")
@@ -70,48 +77,76 @@ try:
 except Exception as e:
     logging.warning("⚠️ Проверка токена: %s", e)
 
+# ── Антифлуд-очередь отправки (1.05 сек на один чат) ─────────
+_out_heap = []
+_out_lock = threading.Lock()
+_out_event = threading.Event()
+_peer_next_send = {}
+_seq = 0
 
-_send_lock = threading.Lock()
-_last_send = {}
+
+def _enqueue_send(peer_id: int, message: str, kw: dict):
+    global _seq
+    with _out_lock:
+        now = time.time()
+        ready = _peer_next_send.get(peer_id, 0)
+        if ready < now:
+            ready = now
+        _peer_next_send[peer_id] = ready + 1.05
+        _seq += 1
+        heapq.heappush(_out_heap, (ready, _seq, int(peer_id), str(message), dict(kw)))
+        _out_event.set()
+
+
+def _sender_loop():
+    while True:
+        item = None
+        with _out_lock:
+            if _out_heap:
+                ready, seq, peer_id, message, kw = _out_heap[0]
+                if ready <= time.time():
+                    item = heapq.heappop(_out_heap)
+        if item is None:
+            wait_time = 0.1
+            with _out_lock:
+                if _out_heap:
+                    wait_time = max(0.01, min(0.5, _out_heap[0][0] - time.time()))
+            _out_event.wait(wait_time)
+            _out_event.clear()
+            continue
+
+        ready, seq, peer_id, message, kw = item
+        kw2 = dict(kw)
+        kw2.pop("peer_id", None)
+        kw2.pop("message", None)
+        kw2["random_id"] = random.randint(1, 2_147_483_647)
+        try:
+            _raw_vk.messages.send(peer_id=peer_id, message=message, **kw2)
+        except vk_api.VkApiError as e:
+            code = getattr(e, "code", None)
+            logging.warning("VK send error peer=%s code=%s: %s", peer_id, code, e)
+            if code in (6, 9, 10):
+                # мягкий повтор через очередь без блокировки других чатов
+                with _out_lock:
+                    _peer_next_send[peer_id] = time.time() + 1.2
+                    _seq += 1
+                    heapq.heappush(_out_heap, (time.time() + 1.2, _seq, peer_id, message, kw))
+                    _out_event.set()
+        except Exception as e:
+            logging.warning("VK send fail peer=%s: %s", peer_id, e)
+
+
+threading.Thread(target=_sender_loop, daemon=True).start()
+
+
+# ── Кэш имён пользователей (без блокировки обработчиков) ─────
+_names_cache = {}
+_names_lock = threading.Lock()
 
 
 def safe_send(vk_obj, peer_id, message, **kw):
-    def _do():
-        try:
-            now = time.time()
-            with _send_lock:
-                last = _last_send.get(peer_id, 0)
-                wait = 0.35 - (now - last)
-                if wait > 0:
-                    time.sleep(wait)
-                _last_send[peer_id] = time.time()
-
-            kw2 = dict(kw)
-            kw2.pop("peer_id", None)
-            kw2.pop("message", None)
-            kw2["random_id"] = random.randint(1, 2_147_483_647)
-            for _ in range(3):
-                try:
-                    _raw_vk.messages.send(peer_id=int(peer_id), message=str(message), **kw2)
-                    return
-                except vk_api.VkApiError as e:
-                    logging.warning("VK send error code=%s: %s", getattr(e, "code", "?"), e)
-                    if getattr(e, "code", None) in (6, 9, 10):
-                        time.sleep(0.6)
-                        continue
-                    return
-                except Exception as e:
-                    logging.warning("VK send fail: %s", e)
-                    return
-        except Exception:
-            logging.exception("safe_send thread error")
-
-    threading.Thread(target=_do, daemon=True).start()
+    _enqueue_send(int(peer_id), str(message), dict(kw))
     return 1
-
-
-_names_cache = {}
-_names_lock = threading.Lock()
 
 
 def safe_user_names(vk_obj, uids):
@@ -121,12 +156,10 @@ def safe_user_names(vk_obj, uids):
             iu = int(u)
         except Exception:
             continue
-        if iu in _names_cache:
+        with _names_lock:
+            if iu not in _names_cache:
+                _names_cache[iu] = f"id{iu}"
             res[iu] = _names_cache[iu]
-        else:
-            res[iu] = f"id{iu}"
-            with _names_lock:
-                _names_cache[iu] = res[iu]
     return res
 
 
@@ -143,6 +176,7 @@ def safe_try_delete(vk_obj, message_id):
     threading.Thread(target=_del, daemon=True).start()
 
 
+# ── Обёртка vk, чтобы прямые вызовы send/delete не вешали потоки ─
 class _SafeMessages:
     def __init__(self, orig):
         self._orig = orig
@@ -159,7 +193,11 @@ class _SafeMessages:
             peer_id = kwargs.get("peer_id")
             message = kwargs.get("message")
         if peer_id and message is not None:
-            return safe_send(self, peer_id, message, **kwargs)
+            kw = dict(kwargs)
+            kw.pop("peer_id", None)
+            kw.pop("message", None)
+            _enqueue_send(int(peer_id), str(message), kw)
+            return 1
         return self._orig.send(*args, **kwargs)
 
 
@@ -176,6 +214,7 @@ class SafeVk:
 
 vk = SafeVk(_raw_vk)
 
+# ── Патчим utils ДО импорта обработчиков ─────────────────────
 import utils as _utils
 _utils.send = safe_send
 _utils.user_name = safe_user_name
@@ -183,6 +222,7 @@ _utils.user_names = safe_user_names
 _utils.try_delete = safe_try_delete
 _utils.rate_ok = lambda *a, **kw: True
 
+# ── Импорт обработчиков ──────────────────────────────────────
 from handlers.help import cmd_help
 from handlers.punish import (
     is_muted, is_gbanned, cmd_mute, cmd_unmute, cmd_warn, cmd_warns,
@@ -215,6 +255,7 @@ from handlers.leaderboard import (
 )
 from handlers import admin_panel, rp, custom_cmd, pools
 
+# Дополнительно подменяем ссылки в уже загруженных модулях
 for _mod_name, _mod in list(sys.modules.items()):
     if _mod_name.startswith("handlers"):
         if hasattr(_mod, "send"):
@@ -341,6 +382,19 @@ def _route(text_low: str) -> str:
     return parts[0]
 
 
+_db_lock = threading.Lock()
+
+
+def _register_chat_and_user(peer_id: int, from_id: int):
+    try:
+        with _db_lock:
+            cur.execute("INSERT OR IGNORE INTO chats (peer_id) VALUES (?)", (peer_id,))
+            cur.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (from_id,))
+            conn.commit()
+    except Exception:
+        logging.exception("register chat/user failed")
+
+
 executor = concurrent.futures.ThreadPoolExecutor(max_workers=8)
 
 
@@ -351,6 +405,8 @@ def process_message(msg):
         if not peer_id or not from_id:
             return
 
+        _register_chat_and_user(peer_id, from_id)
+
         text = _clean(msg.get("text", "").strip())
         if text.lower().startswith("/рп "):
             text = text[1:]
@@ -359,9 +415,29 @@ def process_message(msg):
 
         logging.info("MSG peer=%s from=%s text=%r", peer_id, from_id, text[:80])
 
-        cmd = _route(low)
-        handler = ROUTE.get(cmd)
+        if is_gbanned(from_id):
+            safe_try_delete(vk, msg["id"])
+            return
 
+        cmd = _route(low)
+
+        with _db_lock:
+            cur.execute("SELECT bot_enabled FROM chats WHERE peer_id=?", (peer_id,))
+            row = cur.fetchone()
+        if row and row[0] == 0 and cmd not in ("/start", "/старт"):
+            return
+
+        if is_muted(peer_id, from_id):
+            safe_try_delete(vk, msg["id"])
+            return
+
+        if not low.startswith("/") and not low.startswith("!"):
+            try:
+                track_event(from_id, "message", 1)
+            except Exception:
+                pass
+
+        handler = ROUTE.get(cmd)
         if handler:
             try:
                 handler(vk, msg, peer_id, from_id)
