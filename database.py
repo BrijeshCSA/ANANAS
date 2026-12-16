@@ -1,6 +1,12 @@
+import os
 import sqlite3
+from pathlib import Path
 
-conn = sqlite3.connect("bot.db", check_same_thread=False)
+DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = DATA_DIR / "bot.db"
+
+conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=30)
 cur = conn.cursor()
 
 cur.executescript("""
@@ -148,6 +154,18 @@ CREATE TABLE IF NOT EXISTS exclusive_items (
 CREATE TABLE IF NOT EXISTS sub_bonus (
     user_id INTEGER PRIMARY KEY,
     claimed_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS pools (
+    pool_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT,
+    creator_id INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS pool_chats (
+    pool_id INTEGER,
+    peer_id INTEGER,
+    PRIMARY KEY (pool_id, peer_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_members_peer_user ON chat_members(peer_id, user_id);
