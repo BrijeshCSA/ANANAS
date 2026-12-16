@@ -24,7 +24,7 @@ os.environ.setdefault("SECRET_KEY", "aaQ13axAPQEcczQa")
 
 socket.setdefaulttimeout(15)
 
-# ── Потокобезопасная БД: своё соединение и курсор на каждый поток ──
+# ── Потокобезопасная БД (без смены journal_mode на каждом коннекте) ──
 import database
 
 try:
@@ -44,6 +44,7 @@ except Exception:
     pass
 
 _db_local = threading.local()
+_db_write_lock = threading.RLock()
 
 
 def _get_db():
@@ -52,7 +53,6 @@ def _get_db():
         conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=30)
         try:
             conn.execute("PRAGMA busy_timeout=30000")
-            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
         except Exception:
             pass
@@ -63,8 +63,9 @@ def _get_db():
 
 class DBConnProxy:
     def commit(self):
-        c, _ = _get_db()
-        return c.commit()
+        with _db_write_lock:
+            c, _ = _get_db()
+            return c.commit()
 
     def cursor(self):
         c, _ = _get_db()
@@ -151,59 +152,52 @@ except Exception as e:
     logging.warning("⚠️ Проверка токена: %s", e)
 
 
-# ── Очередь отправки: свой воркер на каждый чат (интервал 1.15 сек) ──
-_peer_queues = {}
-_peer_queues_lock = threading.Lock()
+# ── Единый безопасный отправитель (без флуд-контроля ВК) ─────
+_send_queue = queue.Queue()
+_send_lock = threading.Lock()
+_last_global_send = 0.0
+_last_peer_send = {}
 
 
-def _peer_worker(peer_id: int):
+def _sender_loop():
+    global _last_global_send
     while True:
-        with _peer_queues_lock:
-            q = _peer_queues.get(peer_id)
-        if q is None:
-            return
+        peer_id, message, kw = _send_queue.get()
         try:
-            message, kw = q.get(timeout=60)
-        except queue.Empty:
-            with _peer_queues_lock:
-                q2 = _peer_queues.get(peer_id)
-                if q2 is q and q.empty():
-                    _peer_queues.pop(peer_id, None)
-                    return
-            continue
-        try:
+            while True:
+                with _send_lock:
+                    now = time.time()
+                    wait_global = 2.0 - (now - _last_global_send)
+                    wait_peer = 3.0 - (now - _last_peer_send.get(peer_id, 0.0))
+                    wait = max(wait_global, wait_peer)
+                    if wait <= 0:
+                        _last_global_send = now
+                        _last_peer_send[peer_id] = now
+                        break
+                time.sleep(min(wait, 0.5))
+
             kw2 = dict(kw)
             kw2.pop("peer_id", None)
             kw2.pop("message", None)
-            for attempt in range(4):
-                try:
-                    kw2["random_id"] = random.randint(1, 2_147_483_647)
-                    _raw_vk.messages.send(peer_id=peer_id, message=message, **kw2)
-                    break
-                except vk_api.VkApiError as e:
-                    code = getattr(e, "code", None)
-                    logging.warning("VK send error peer=%s attempt=%s code=%s: %s", peer_id, attempt, code, e)
-                    if code in (6, 9, 10):
-                        time.sleep(1.2 + attempt * 0.5)
-                        continue
-                    break
-                except Exception as e:
-                    logging.warning("VK send fail peer=%s: %s", peer_id, e)
-                    break
+            kw2["random_id"] = random.randint(1, 2_147_483_647)
+            try:
+                _raw_vk.messages.send(peer_id=peer_id, message=message, **kw2)
+            except vk_api.VkApiError as e:
+                code = getattr(e, "code", None)
+                logging.warning("VK send error peer=%s code=%s: %s", peer_id, code, e)
+                if code in (6, 9, 10):
+                    time.sleep(5)
+            except Exception as e:
+                logging.warning("VK send fail peer=%s: %s", peer_id, e)
         finally:
-            q.task_done()
-            time.sleep(1.15)
+            _send_queue.task_done()
+
+
+threading.Thread(target=_sender_loop, daemon=True).start()
 
 
 def _enqueue_send(peer_id: int, message: str, kw: dict):
-    peer_id = int(peer_id)
-    with _peer_queues_lock:
-        q = _peer_queues.get(peer_id)
-        if q is None:
-            q = queue.Queue()
-            _peer_queues[peer_id] = q
-            threading.Thread(target=_peer_worker, args=(peer_id,), daemon=True).start()
-        q.put((str(message), dict(kw)))
+    _send_queue.put((int(peer_id), str(message), dict(kw)))
 
 
 def safe_send(vk_obj, peer_id, message, **kw):
@@ -299,7 +293,6 @@ class SafeVk:
 
 vk = SafeVk(_raw_vk)
 
-# Патчим utils ДО импорта обработчиков
 import utils as _utils
 _utils.send = safe_send
 _utils.user_name = safe_user_name
@@ -307,7 +300,6 @@ _utils.user_names = safe_user_names
 _utils.try_delete = safe_try_delete
 _utils.rate_ok = lambda *a, **kw: True
 
-# ── Импорт обработчиков ──────────────────────────────────────
 from handlers.help import cmd_help
 from handlers.punish import (
     is_muted, is_gbanned, cmd_mute, cmd_unmute, cmd_warn, cmd_warns,
@@ -466,16 +458,17 @@ def _route(text_low: str) -> str:
     return parts[0]
 
 
-def _register_bg(peer_id, from_id):
+def _register_chat_and_user(peer_id, from_id):
     try:
-        cur.execute("INSERT OR IGNORE INTO chats (peer_id) VALUES (?)", (peer_id,))
-        cur.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (from_id,))
-        conn.commit()
+        with _db_write_lock:
+            cur.execute("INSERT OR IGNORE INTO chats (peer_id) VALUES (?)", (peer_id,))
+            cur.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (from_id,))
+            conn.commit()
     except Exception:
         logging.exception("register chat/user failed")
 
 
-executor = concurrent.futures.ThreadPoolExecutor(max_workers=32)
+executor = concurrent.futures.ThreadPoolExecutor(max_workers=16)
 
 
 def process_message(msg):
@@ -493,7 +486,7 @@ def process_message(msg):
 
         logging.info("MSG peer=%s from=%s text=%r", peer_id, from_id, text[:80])
 
-        _register_bg(peer_id, from_id)
+        _register_chat_and_user(peer_id, from_id)
 
         try:
             if is_gbanned(from_id):
